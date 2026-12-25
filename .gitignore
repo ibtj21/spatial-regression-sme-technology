@@ -1,0 +1,14 @@
+# Survey data (not shared)
+data/*.xlsx
+data/*.csv
+
+# R / knitr output
+.Rhistory
+.RData
+.Rproj.user/
+*_files/
+*_cache/
+*.html
+*.log
+*.tex
+*.aux
