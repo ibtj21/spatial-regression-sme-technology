@@ -1,0 +1,564 @@
+---
+title: "SDEM Analysis — Manski Peer-Effects Extension"
+author: "Statistical Modelling Group 1, USIU-Africa"
+date: "March 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+subtitle: Coping with Technology Among SMEs — K = 5 Nearest Neighbours
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 8,
+  fig.height = 5.5,
+  fig.align  = "center"
+)
+library(readxl); library(spdep); library(spatialreg); library(sf)
+library(sp); library(ggplot2); library(dplyr); library(lmtest)
+library(corrplot); library(viridis); library(gridExtra)
+library(tidyr); library(stringr)
+```
+
+## 1. Data Preparation
+
+```{r data-loading}
+df <- read_excel("../data/Cleaned_Mapping_Data.xlsx")
+
+vars <- c("Cop_With_Tech", "Access_to_Technology", "ICT_Competency", "Openness",
+          "W_Interdisciplinary", "W_Training", "M_Digital_Skills", "Collaboration",
+          "Finance_barrier", "Gov_barrier", "Total_Number_Employed",
+          "_geopoint_latitude", "_geopoint_longitude")
+
+df_model <- df[, vars] %>%
+  rename(lat = `_geopoint_latitude`, lon = `_geopoint_longitude`) %>%
+  na.omit() %>%
+  mutate(log_Total_Employed = log1p(Total_Number_Employed))
+
+predictors <- c("Access_to_Technology", "ICT_Competency", "Openness",
+                "W_Interdisciplinary", "W_Training", "M_Digital_Skills",
+                "Collaboration", "Finance_barrier", "Gov_barrier",
+                "log_Total_Employed")
+
+cat("Observations after cleaning:", nrow(df_model), "\n")
+```
+
+------------------------------------------------------------------------
+
+## 2. Descriptive Statistics
+
+```{r summary-stats}
+summary(df_model[, c("Cop_With_Tech", predictors)])
+```
+
+## 3. Spatial Weights Matrix (k = 5 KNN)
+
+```{r spatial-weights}
+# Jitter duplicate coordinates to avoid KNN errors
+coord_df <- data.frame(lon = df_model$lon, lat = df_model$lat)
+dup_mask <- duplicated(coord_df) | duplicated(coord_df, fromLast = TRUE)
+
+set.seed(42)
+df_model$lon_jit <- df_model$lon
+df_model$lat_jit <- df_model$lat
+
+if (any(dup_mask)) {
+  n_dup <- sum(dup_mask)
+  df_model$lon_jit[dup_mask] <- df_model$lon[dup_mask] + runif(n_dup, -0.000005, 0.000005)
+  df_model$lat_jit[dup_mask] <- df_model$lat[dup_mask] + runif(n_dup, -0.000005, 0.000005)
+  cat("Duplicate coordinates jittered:", n_dup, "observations\n")
+} else {
+  cat("No duplicate coordinates detected.\n")
+}
+
+coords_jit <- cbind(df_model$lon_jit, df_model$lat_jit)
+knn5 <- knn2nb(knearneigh(coords_jit, k = 5))
+lw   <- nb2listw(knn5, style = "W", zero.policy = TRUE)
+summary(lw)
+```
+
+------------------------------------------------------------------------
+
+## 4. OLS Baseline & Spatial Autocorrelation Tests
+
+```{r ols}
+formula_ols <- Cop_With_Tech ~ Access_to_Technology + ICT_Competency + Openness +
+  W_Interdisciplinary + W_Training + M_Digital_Skills + Collaboration +
+  Finance_barrier + Gov_barrier + log_Total_Employed
+
+ols_model <- lm(formula_ols, data = df_model)
+summary(ols_model)
+```
+
+```{r morans-i}
+moran.test(residuals(ols_model), lw, zero.policy = TRUE)
+```
+
+```{r lm-tests}
+lm_tests <- lm.LMtests(ols_model, lw,
+                        test = c("LMlag", "LMerr", "RLMlag", "RLMerr"),
+                        zero.policy = TRUE)
+print(lm_tests)
+```
+
+## 5. SEM Nested Baseline
+
+```{r sem}
+sem_model <- errorsarlm(formula_ols,
+                         data        = df_model,
+                         listw       = lw,
+                         zero.policy = TRUE)
+```
+
+## 6. SDEM Model
+
+```{r sdem}
+sdem_model <- errorsarlm(formula_ols,
+                          data        = df_model,
+                          listw       = lw,
+                          etype       = "emixed",   # includes WX·theta terms
+                          zero.policy = TRUE)
+summary(sdem_model)
+```
+
+## SDEM Model Interpretation
+
+**Lambda (λ = 0.146, p = 0.004):** part of the unexplained variation in
+coping is shared with the five nearest neighbours, consistent with
+unmeasured local conditions that cluster geographically.
+
+**Own-firm coefficients (β):** five predictors significant at p \< 0.01
+— `ICT_Competency` (β = 0.152), `Openness` (β = 0.095),
+`W_Interdisciplinary` (β = 0.210), `W_Training` (β = 0.200),
+`M_Digital_Skills` (β = 0.207) — and `log_Total_Employed`
+(β = 0.037, p = 0.026).
+
+**Neighbour spillover coefficients (θ):** Three lag terms significant.
+`lag.Access_to_Technology` (θ = −0.171, p = 0.016) — possibly a
+competition effect (a hypothesis, not tested here). `lag.ICT_Competency` (θ = 0.181, p = 0.034) and
+`lag.W_Training` (θ = 0.169, p = 0.016) .
+
+**LR test (SDEM vs SEM):** LR = 21.42, p = 0.018. The spatially lagged explanatory
+variables (WX, θ) are jointly significant, indicating that SDEM provides
+a better fit than SEM. This confirms that neighbours’ characteristics
+contribute meaningfully to explaining the outcome, beyond the spatial
+error captured by SEM.
+
+## 7. SDEM Coefficients Table & Plot
+
+```{r sdem-impacts}
+sdem_impacts <- impacts(sdem_model, listw = lw, zstats = TRUE, R = 200)
+summary(sdem_impacts, zstats = TRUE, short = TRUE)
+```
+
+#### Because there is no feedback loop (no spatial lag of Y),
+
+-   β (own variables) → Direct effects and
+-   θ (WX / lag variables) → Indirect (spillover) effects
+
+```{r sdem-coeff-plot, fig.cap="SDEM coefficient plot: own-X (beta) and neighbour-WX (theta) estimates with 95% CI"}
+
+
+# Extract coefficients
+sdem_coef_raw <- as.data.frame(summary(sdem_model)$Coef)
+sdem_coef_raw$Variable <- rownames(sdem_coef_raw)
+
+# Rename columns
+colnames(sdem_coef_raw)[1:4] <- c("Estimate", "Std_Error", "z_value", "p_value")
+
+# Clean dataset
+sdem_coef <- sdem_coef_raw %>%
+  filter(!Variable %in% c("(Intercept)", "lambda")) %>%  # remove intercept + spatial error term
+  mutate(
+    Term_Type = ifelse(grepl("^lag\\.", Variable),
+                       "WX (theta — neighbour X)",
+                       "X (beta — own)"),
+    Clean_Name = gsub("^lag\\.", "W_", Variable),
+    Significant = ifelse(p_value < 0.05, "p < 0.05", "n.s.")
+  )
+
+# Plot
+ggplot(sdem_coef,
+       aes(x = reorder(Clean_Name, Estimate),
+           y = Estimate,
+           colour = Significant,
+           shape  = Term_Type)) +
+  geom_point(size = 3.5) +
+  geom_errorbar(aes(ymin = Estimate - 1.96 * Std_Error,
+                    ymax = Estimate + 1.96 * Std_Error),
+                width = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  coord_flip() +
+  scale_colour_manual(values = c("p < 0.05" = "#1b7837", "n.s." = "#d73027")) +
+  scale_shape_manual(values  = c("X (beta — own)"           = 16,
+                                 "WX (theta — neighbour X)" = 17)) +
+  labs(title    = "SDEM Coefficient Plot",
+       subtitle = "Circles = beta (own X)   |   Triangles = theta (neighbour WX)   |   95% CI",
+       x = NULL, y = "Estimate", colour = NULL, shape = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation:** Circles (●) show the focal SME's own-predictor
+effect; triangles (▲) show the additional neighbourhood spillover.
+Because SDEM has no $\rho Wy$ loop, these values are already the final
+policy-relevant numbers — unlike SDM, no correction factor is applied.
+Variables with both a significant circle and a significant triangle
+deliver **double dividends**: own-firm improvement plus immediate
+neighbourhood benefit. Variables with a significant theta but
+non-significant beta identify pure spillover channels — the
+neighbourhood effect exists even when the focal firm itself shows no
+significant own-predictor effect, which may signal strong peer-learning
+or local externality mechanisms worth targeting through cluster-level
+interventions.
+
+------------------------------------------------------------------------
+
+## 8. SDEM Residual Diagnostics
+
+```{r sdem-moran}
+sdem_resid <- residuals(sdem_model)
+moran.test(sdem_resid, lw, zero.policy = TRUE)
+```
+
+```{r sdem-bp}
+X_mat      <- model.matrix(formula_ols, data = df_model)
+bp_df      <- as.data.frame(X_mat[, -1])
+bp_df$sq_resid <- sdem_resid^2
+bp_aux     <- lm(sq_resid ~ ., data = bp_df)
+bp_stat    <- summary(bp_aux)$r.squared * length(sdem_resid)
+bp_df_stat <- ncol(X_mat) - 1
+bp_pval    <- pchisq(bp_stat, df = bp_df_stat, lower.tail = FALSE)
+
+cat("Breusch-Pagan statistic:", round(bp_stat, 4),
+    "  df:", bp_df_stat,
+    "  p-value:", round(bp_pval, 4), "\n")
+```
+
+## 9. Likelihood Ratio Test: SDEM vs SEM
+
+```{r lr-test-sdem-sem}
+lr_stat <- 2 * (as.numeric(logLik(sdem_model)) - as.numeric(logLik(sem_model)))
+lr_df   <- length(predictors)
+lr_pval <- pchisq(lr_stat, df = lr_df, lower.tail = FALSE)
+
+cat("LR statistic:", round(lr_stat, 4),
+    "  df:", lr_df,
+    "  p-value:", round(lr_pval, 4), "\n")
+cat("p < 0.05 → SDEM preferred over SEM (WX·theta terms are jointly significant)\n")
+cat("p ≥ 0.05 → SEM is adequate (theta = 0 restriction cannot be rejected)\n")
+```
+
+## 10. Manski Decomposition & Effect Identification
+
+The Manski (1993) linear-in-means model provides the theoretical
+scaffold for interpreting *why* spatial models are needed and *what*
+each model actually estimates. Every spatial regression is, at its core,
+an attempt to disentangle three types of peer effect that Manski
+formalised:
+
+| Manski Term                             | What it means                                            | Captured by               |
+|------------------------|------------------------|------------------------|
+| **Endogenous effect** δ·ȳ₋ᵢ             | neighbours' *outcomes* affect your outcome               | `ρWy` in SAR / SDM        |
+| **Exogenous (contextual) effect** γ·x̄₋ᵢ | neighbours' *characteristics* affect your outcome        | `WXθ` in SDM / SDEM / SLX |
+| **Correlated effect** ηᵢ                | shared unobserved environment makes nearby firms similar | `λWu` in SEM / SDEM       |
+
+SDEM — your chosen model — captures the **exogenous** and **correlated**
+effects but deliberately omits the endogenous channel (no `ρWy`). This
+is a theoretically conservative and often more credible choice: it says
+nearby SMEs look alike because (a) they face similar local conditions
+(λ), and (b) characteristics of nearby firms directly spill over (θ),
+*not* because one firm's technology adoption outcome mechanically drives
+another's.
+
+### 10.1 Manski-framed mapping of your models
+
+```{r manski-table}
+manski_map <- data.frame(
+  Model = c("OLS", "SAR", "SEM", "SDM", "SDEM"),
+
+  # Which Manski channel each model captures
+  Endogenous_delta  = c("Ignored", "Captured (rho)", "Ignored",
+                         "Captured (rho)", "Ignored"),
+  Exogenous_gamma   = c("Ignored", "Ignored", "Ignored",
+                         "Captured (theta)", "Captured (theta)"),
+  Correlated_eta    = c("Ignored", "Ignored", "Captured (lambda)",
+                         "Ignored", "Captured (lambda)"),
+
+  # Practical consequence for interpretation
+  Beta_interpretation = c(
+    "Unbiased only if no spatial dep.",
+    "Biased if WX omitted",
+    "Corrected for error clustering",
+    "Requires LeSage-Pace decomposition",
+    "Direct effect = beta (no correction needed)"
+  )
+)
+
+print(manski_map)
+```
+
+**Key insight for your study:** Because SDEM omits `ρWy`, your β
+coefficients are already the *direct* (own-firm) effects — no
+matrix-inverse correction is needed. The θ coefficients are the
+*exogenous spillover* effects: how a neighbouring SME's characteristic
+(e.g., its ICT competency) affects your firm's technology coping. The λ
+parameter absorbs the *correlated effect* — unobserved regional factors
+(infrastructure, local policy climate, business culture) that make
+nearby SMEs look similar.
+
+### 10.2 Reflection problem check
+
+The reflection problem warns that endogenous and exogenous effects are
+not separately identified in a cross-section **unless** the weights
+matrix W provides genuine exclusion restrictions (i.e., who is a
+neighbour differs from who shares group characteristics).
+
+```{r reflection-check}
+# Practical check: if SDM rho is significant AND theta is also significant,
+# the reflection problem is at its worst — you cannot cleanly separate them.
+# If rho is NOT significant in SDM, the endogenous channel is weak and
+# SDEM's exclusion of rho is supported by the data.
+
+sdm_model <- lagsarlm(formula_ols, data = df_model,
+                       listw = lw, type = "mixed", zero.policy = TRUE)
+
+cat("=== SDM spatial lag parameter (rho) ===\n")
+cat(sprintf("  rho  = %.4f\n", summary(sdm_model)$rho))
+cat(sprintf("  SE   = %.4f\n", summary(sdm_model)$rho.se))
+
+# Wald z-test for rho
+rho_val <- summary(sdm_model)$rho
+rho_se  <- summary(sdm_model)$rho.se
+rho_z   <- rho_val / rho_se
+rho_p   <- 2 * pnorm(abs(rho_z), lower.tail = FALSE)
+
+cat(sprintf("  z    = %.4f\n", rho_z))
+cat(sprintf("  p (2-sided Wald) = %.4f\n\n", rho_p))
+
+cat("=== SDEM spatial error parameter (lambda) ===\n")
+cat(sprintf("  lambda = %.4f\n", summary(sdem_model)$lambda))
+cat(sprintf("  lambda SE = %.4f\n\n", summary(sdem_model)$lambda.se))
+
+cat("--- Manski interpretation ---\n")
+if (rho_p > 0.05) {
+  cat("rho NOT significant: endogenous peer effect is weak.\n")
+  cat("SDEM's exclusion of Wy is SUPPORTED by the data.\n")
+  cat("Your beta and theta estimates cleanly map to exogenous + correlated effects.\n")
+} else {
+  cat("rho IS significant: an endogenous channel may exist.\n")
+  cat("Consider reporting SDM impacts alongside SDEM for robustness.\n")
+}
+```
+
+### 10.3 Manski effect decomposition for significant variables
+
+```{r manski-decomp}
+# Extract SDEM own (beta) and neighbour (theta) coefficients
+sdem_coefs <- as.data.frame(summary(sdem_model)$Coef)
+colnames(sdem_coefs) <- c("Estimate", "SE", "z", "p")
+sdem_coefs$Variable  <- rownames(sdem_coefs)
+
+own_coefs <- sdem_coefs %>%
+  filter(!grepl("^lag\\.", Variable),
+         !Variable %in% c("(Intercept)", "lambda")) %>%
+  rename(beta = Estimate, beta_se = SE, beta_p = p) %>%
+  select(Variable, beta, beta_se, beta_p)
+
+lag_coefs <- sdem_coefs %>%
+  filter(grepl("^lag\\.", Variable)) %>%
+  mutate(Variable = gsub("^lag\\.", "", Variable)) %>%
+  rename(theta = Estimate, theta_se = SE, theta_p = p) %>%
+  select(Variable, theta, theta_se, theta_p)
+
+manski_decomp <- left_join(own_coefs, lag_coefs, by = "Variable") %>%
+  mutate(
+    Manski_Channel = case_when(
+      beta_p < 0.05 & !is.na(theta_p) & theta_p < 0.05 ~ "Both: own + exogenous spillover",
+      beta_p < 0.05 & (is.na(theta_p) | theta_p >= 0.05) ~ "Own-firm effect only",
+      beta_p >= 0.05 & !is.na(theta_p) & theta_p < 0.05 ~ "Pure exogenous spillover",
+      TRUE ~ "Not significant"
+    ),
+    beta  = round(beta,  4),
+    theta = round(theta, 4)
+  ) %>%
+  select(Variable, beta, beta_p, theta, theta_p, Manski_Channel)
+
+print(manski_decomp)
+```
+
+**How to read this table:** - *Both: own + exogenous spillover* —
+improving this characteristic in your firm AND in neighbouring firms
+both matter independently. These are your highest-priority policy levers
+(double dividend). - *Own-firm effect only* — only the focal SME's own
+level matters; no spillover from neighbours detected. - *Pure exogenous
+spillover* — the firm's own level is not significant but its neighbours'
+level is. This signals a **peer-learning / local externality**
+mechanism: you benefit from nearby firms having this trait even if you
+do not. - *Not significant* — neither channel is active for this
+variable.
+
+------------------------------------------------------------------------
+
+## 11. Full Model Comparison
+
+```{r full-comparison}
+sar_model    <- lagsarlm(formula_ols, data = df_model, listw = lw, zero.policy = TRUE)
+sdm_model    <- lagsarlm(formula_ols, data = df_model, listw = lw, type = "mixed", zero.policy = TRUE)
+sar_pseudoR2  <- cor(fitted(sar_model),  df_model$Cop_With_Tech)^2
+sdm_pseudoR2  <- cor(fitted(sdm_model),  df_model$Cop_With_Tech)^2
+sem_pseudoR2  <- cor(fitted(sem_model),  df_model$Cop_With_Tech)^2
+sdem_pseudoR2 <- cor(fitted(sdem_model), df_model$Cop_With_Tech)^2
+
+# Moran's I on each model's residuals (spatial cleanliness check)
+mi_ols  <- moran.test(residuals(ols_model),  lw, zero.policy = TRUE)
+mi_sar  <- moran.test(residuals(sar_model),  lw, zero.policy = TRUE)
+mi_sdm  <- moran.test(residuals(sdm_model),  lw, zero.policy = TRUE)
+mi_sem  <- moran.test(residuals(sem_model),  lw, zero.policy = TRUE)
+mi_sdem <- moran.test(residuals(sdem_model), lw, zero.policy = TRUE)
+
+full_comparison <- data.frame(
+  Model           = c("OLS", "SAR", "SDM", "SEM", "SDEM"),
+  AIC             = round(c(AIC(ols_model), AIC(sar_model), AIC(sdm_model),
+                             AIC(sem_model), AIC(sdem_model)), 2),
+  LogLik          = round(c(as.numeric(logLik(ols_model)), as.numeric(logLik(sar_model)),
+                             as.numeric(logLik(sdm_model)), as.numeric(logLik(sem_model)),
+                             as.numeric(logLik(sdem_model))), 2),
+  R2_PseudoR2     = round(c(summary(ols_model)$r.squared,
+                             sar_pseudoR2, sdm_pseudoR2, sem_pseudoR2, sdem_pseudoR2), 4),
+  Rho             = c(NA, round(summary(sar_model)$rho, 4),
+                       round(summary(sdm_model)$rho, 4), NA, NA),
+  Lambda          = c(NA, NA, NA,
+                       round(summary(sem_model)$lambda, 4),
+                       round(summary(sdem_model)$lambda, 4)),
+  Moran_I_resid   = round(c(mi_ols$statistic,  mi_sar$statistic,
+                              mi_sdm$statistic,  mi_sem$statistic,
+                              mi_sdem$statistic), 4),
+  Moran_p         = round(c(mi_ols$p.value,  mi_sar$p.value,
+                              mi_sdm$p.value,  mi_sem$p.value,
+                              mi_sdem$p.value), 4),
+  # Manski channels each model captures
+  Endogenous_rho  = c("No",  "Yes", "Yes", "No",  "No"),
+  Exogenous_WX    = c("No",  "No",  "Yes", "No",  "Yes"),
+  Correlated_lam  = c("No",  "No",  "No",  "Yes", "Yes"),
+  Has_Wy          = c("No",  "Yes", "Yes", "No",  "No"),
+  Spillover_Reach = c("None", "Global", "Global", "Local-error", "Local")
+)
+
+print(full_comparison)
+```
+
+### How to compare — decision rules
+
+```{r comparison-guide, results='asis'}
+cat("
+STEP 1 — AIC / BIC (lower = better fit, penalised for complexity)
+  - Compare SDEM vs SEM: if SDEM AIC is lower by > 2, the WX theta terms justify
+    the extra parameters.
+  - Compare SDEM vs SDM: if SDEM AIC is comparable but rho in SDM is not
+    significant, SDEM is the more parsimonious and theoretically cleaner choice.
+
+STEP 2 — Moran's I on residuals (should be near zero, p > 0.05)
+  - A spatial model is adequate only if it removes spatial autocorrelation
+    from the residuals.
+  - If OLS Moran I is large and significant but SDEM Moran I is near zero
+    and non-significant, SDEM has successfully absorbed the spatial structure.
+
+STEP 3 — LR test (SDEM vs SEM, already in Section 9)
+  - Significant LR means theta != 0, i.e., exogenous spillovers are real.
+  - This formally justifies SDEM over the simpler SEM.
+
+STEP 4 — Manski reflection problem (Section 10.2)
+  - If rho in SDM is NOT significant: endogenous channel is absent;
+    SDEM is preferred on theoretical grounds too.
+  - If rho IS significant: report both SDM and SDEM; discuss which
+    mechanism is more plausible for your SME context.
+
+STEP 5 — Pseudo-R2 (higher = better predictive fit)
+  - Use as a secondary check, not a primary criterion.
+  - Spatial models often improve R2 by 2-5pp over OLS when dependence is real.
+")
+```
+
+### Visualising the comparison
+
+```{r comparison-plot, fig.cap="Model comparison: AIC and residual Moran's I"}
+library(tidyr)
+
+# AIC bar chart
+p_aic <- ggplot(full_comparison,
+                aes(x = reorder(Model, AIC), y = AIC, fill = Model)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = round(AIC, 1)), hjust = -0.1, size = 3.5) +
+  coord_flip() +
+  scale_fill_manual(values = c(OLS   = "#888780",
+                                SAR   = "#7F77DD",
+                                SDM   = "#D85A30",
+                                SEM   = "#1D9E75",
+                                SDEM  = "#378ADD")) +
+  labs(title = "AIC by model (lower = better)", x = NULL, y = "AIC") +
+  theme_bw(base_size = 12)
+
+# Moran's I on residuals
+p_moran <- ggplot(full_comparison,
+                  aes(x = reorder(Model, -Moran_I_resid),
+                      y = Moran_I_resid,
+                      fill = Moran_p < 0.05)) +
+  geom_col(width = 0.6) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+  scale_fill_manual(values = c("TRUE" = "#E24B4A", "FALSE" = "#1D9E75"),
+                    labels = c("TRUE" = "Still significant (p<0.05)",
+                               "FALSE" = "Removed (p≥0.05)"),
+                    name = "Residual autocorrelation") +
+  labs(title = "Moran's I on residuals (near zero = good)",
+       x = NULL, y = "Moran's I statistic") +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "bottom")
+
+gridExtra::grid.arrange(p_aic, p_moran, ncol = 2)
+```
+
+### Manski channel coverage heatmap
+
+```{r manski-heatmap, fig.cap="Which Manski peer-effect channel each model captures"}
+channel_df <- full_comparison %>%
+  select(Model, Endogenous_rho, Exogenous_WX, Correlated_lam) %>%
+  pivot_longer(-Model,
+               names_to  = "Manski_Channel",
+               values_to = "Captured") %>%
+  mutate(
+    Manski_Channel = recode(Manski_Channel,
+      Endogenous_rho = "Endogenous (rho·Wy)",
+      Exogenous_WX   = "Exogenous (theta·WX)",
+      Correlated_lam = "Correlated (lambda·Wu)"
+    ),
+    Captured = factor(Captured, levels = c("Yes", "No"))
+  )
+
+ggplot(channel_df,
+       aes(x = Manski_Channel, y = Model, fill = Captured)) +
+  geom_tile(colour = "white", linewidth = 1.2) +
+  geom_text(aes(label = Captured), size = 4, fontface = "bold",
+            colour = "white") +
+  scale_fill_manual(values = c(Yes = "#1D9E75", No = "#E24B4A")) +
+  scale_x_discrete(labels = function(x) stringr::str_wrap(x, width = 16)) +
+  labs(title   = "Manski channel coverage by model",
+       subtitle = "Green = channel captured   |   Red = channel absent",
+       x = "Manski peer-effect channel", y = "Model", fill = NULL) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "none",
+        axis.text.x = element_text(size = 10))
+```
+
+*End of SDEM Analysis with Manski Framework*

@@ -1,0 +1,504 @@
+---
+title: "Spatial Durbin Model (SDM) Analysis"
+author: "Statistical Modelling Group 1, USIU-Africa"
+date: "March 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+subtitle: Coping with Technology Among SMEs
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 8,
+  fig.height = 5.5,
+  fig.align  = "center"
+)
+library(readxl); library(spdep); library(spatialreg); library(sf)
+library(sp); library(ggplot2); library(dplyr); library(lmtest)
+library(corrplot); library(viridis); library(gridExtra)
+```
+
+## 1. Data Preparation
+
+```{r data-loading}
+df <- read_excel("../data/Cleaned_Mapping_Data.xlsx")
+
+vars <- c("Cop_With_Tech", "Access_to_Technology", "ICT_Competency", "Openness",
+          "W_Interdisciplinary", "W_Training", "M_Digital_Skills", "Collaboration",
+          "Finance_barrier", "Gov_barrier", "Total_Number_Employed",
+          "_geopoint_latitude", "_geopoint_longitude")
+
+df_model <- df[, vars] %>%
+  rename(lat = `_geopoint_latitude`, lon = `_geopoint_longitude`) %>%
+  na.omit() %>%
+  mutate(log_Total_Employed = log1p(Total_Number_Employed))
+
+predictors <- c("Access_to_Technology", "ICT_Competency", "Openness",
+                "W_Interdisciplinary", "W_Training", "M_Digital_Skills",
+                "Collaboration", "Finance_barrier", "Gov_barrier",
+                "log_Total_Employed")
+
+cat("Observations after cleaning:", nrow(df_model), "\n")
+```
+
+### Reasons for Logtransformation
+
+-   **Right skew correction**: `Total_Number_Employed` ranges 0–100 with
+    most SMEs clustering near the low end; log compression reduces the
+    influence of large outliers on regression estimates.
+
+-   **Scale compatibility**: All other predictors are on a 1–5 Likert
+    scale; log transformation rescales employment into a comparable,
+    interpretable unit alongside them.
+
+-   **Zero-safe transformation**: `log1p(x) = log(1 + x)` returns 0 when
+    employment = 0, avoiding the undefined `log(0) = -∞` that would drop
+    sole-trader observations from the model.
+
+## 2. Descriptive Statistics
+
+```{r summary-stats}
+summary(df_model[, c("Cop_With_Tech", predictors)])
+```
+
+```{r correlation-matrix}
+cor_mat <- cor(df_model[, c("Cop_With_Tech", predictors)], use = "complete.obs")
+round(cor_mat, 3)
+```
+
+## Why Threshold Distance and KNN — Not Contiguity or Fixed Distance Band
+
+**Why NOT Contiguity:**
+
+-   Our observations are individual SMEs recorded as GPS coordinate
+    **points**, not polygons — contiguity requires shared borders
+    between area geometries (counties, wards) which do not exist for
+    point data
+-   Aggregating 1,010 SMEs up to administrative areas would destroy
+    firm-level variation and make individual-level inference impossible
+
+**Why NOT Fixed Distance Band:**
+
+-   SMEs are unevenly distributed across the study area — urban clusters
+    would generate dozens of neighbours per firm while isolated rural
+    SMEs could end up with zero, creating unstable and incomparable
+    neighbourhood structures
+-   The threshold $d$ has no theoretically motivated value for
+    SME-to-SME spillovers, making any fixed choice arbitrary and
+    difficult to justify
+
+**What a threshold distance would offer (tested below):**
+
+-   Uses the data itself to determine $d$ — specifically the minimum
+    distance that guarantees every SME has at least one neighbour,
+    making it objective and driven by the actual geographic spread of
+    the sample
+-   Preserves realistic geographic variation in neighbourhood size,
+    reflecting the genuine spatial concentration of business activity
+    across the study area
+
+**Why KNN (**$k = 5$):
+
+-   Guarantees every SME has exactly 5 neighbours regardless of
+    geographic density, producing a balanced and stable weights matrix
+    with no isolates by construction
+
+-   Treats all 1,010 SMEs symmetrically — no firm is disadvantaged by
+    being located in a sparsely populated area, ensuring consistent
+    model behaviour across the full sample
+
+## 3. Spatial Weights Matrix (k = 5 KNN)
+
+### Threshold Distance Weights (tested and rejected)
+
+```{r threshold-weights}
+coords <- cbind(df_model$lon, df_model$lat)
+
+# Step 1: find the minimum distance that guarantees every SME has at least 1 neighbour
+k1    <- knn2nb(knearneigh(coords, k = 1))
+max_d <- max(unlist(nbdists(k1, coords)))
+cat("Minimum threshold distance:", round(max_d, 6), "degrees\n")
+
+# Step 2: build the distance-band weights matrix
+nb_thr <- dnearneigh(coords, d1 = 0, d2 = max_d)
+lw_thr <- nb2listw(nb_thr, style = "W", zero.policy = TRUE)
+summary(lw_thr)
+```
+
+### Threshold Distance — Output Summary
+
+The minimum threshold distance of **0.053 degrees (\~5–6 km)**
+guarantees no isolates, but produces a severely over-connected weights
+matrix:
+
+-   **Average neighbours per SME: 338** — each firm is connected to
+    roughly one third of the entire 1,010-firm sample, far exceeding any
+    meaningful definition of a local neighbourhood
+-   **Neighbourhood sizes range from 1 to 582** — SME 691 alone connects
+    to 582 firms (58% of the sample) while SMEs 1 and 2 have just 1
+    neighbour each, revealing extreme urban–rural imbalance
+-   **33.5% of all possible links are active** — the matrix is too dense
+    for local spillover analysis; row-standardised weights of \~1/338
+    per neighbour reduce individual firm influence to near zero
+
+**Verdict:** The threshold distance specification is unsuitable for this
+dataset. The resulting $W$ functions as a near-global averaging operator
+rather than a local neighbourhood structure, confirming that **KNN
+(**$k = 5$) — which assigns exactly 5 neighbours to every SME
+consistently — is the appropriate spatial weights specification for this
+analysis.
+
+### Step 1 — Detect and Jitter Duplicate Coordinates
+
+```{r jitter}
+# Jitter duplicate coordinates to avoid KNN errors
+coord_df <- data.frame(lon = df_model$lon, lat = df_model$lat)
+dup_mask <- duplicated(coord_df) | duplicated(coord_df, fromLast = TRUE)
+set.seed(42)
+df_model$lon_jit <- df_model$lon
+df_model$lat_jit <- df_model$lat
+
+if (any(dup_mask)) {
+  n_dup <- sum(dup_mask)
+  df_model$lon_jit[dup_mask] <- df_model$lon[dup_mask] + runif(n_dup, -0.000005, 0.000005)
+  df_model$lat_jit[dup_mask] <- df_model$lat[dup_mask] + runif(n_dup, -0.000005, 0.000005)
+  cat("Duplicate coordinates jittered:", n_dup, "observations\n")
+} else {
+  cat("No duplicate coordinates detected.\n")
+}
+```
+
+### Step 2 — Build KNN Weights Matrix
+
+```{r spatial-weights}
+coords_jit <- cbind(df_model$lon_jit, df_model$lat_jit)
+knn5 <- knn2nb(knearneigh(coords_jit, k = 5))
+lw   <- nb2listw(knn5, style = "W", zero.policy = TRUE)
+summary(lw)
+```
+
+### KNN (k = 5) — Output Summary
+
+**Why KNN over Threshold Distance:** The threshold distance
+specification (0.053 degrees) produced an average of **338 neighbours
+per SME** — connecting each firm to roughly one third of the entire
+sample. This destroys local meaning, making $Wy$ a near-global average
+rather than a true local neighbourhood measure. KNN fixes exactly **5
+neighbours** per SME regardless of geographic density, preserving local
+structure consistently across all 1,010 firms.
+
+**Output Summary:**
+
+-   **n = 1,010** — all SMEs retained, no isolates
+-   **Average links = 5** — every SME has exactly 5 neighbours by
+    construction
+-   **S0 = 1,010 = n** — row-standardisation confirmed; each SME's
+    weights sum to 1, so $Wy$ is a true average of 5 nearest neighbours
+-   **S1 = 346.4** — below the perfectly symmetric value (404)
+    confirming KNN is partially asymmetric as expected; being in
+    someone's 5 nearest neighbours does not guarantee they are in yours
+-   **Each weight = 0.2** — all 5 neighbours carry equal influence; no
+    single neighbour dominates
+
+**Verdict:** KNN $k = 5$ produces a balanced, stable, and locally
+meaningful weights matrix — the correct specification for point-level
+SME data where firms are unevenly distributed across the study area.
+
+## 4. OLS Baseline & Spatial Autocorrelation Tests
+
+```{r ols}
+ols_formula <- Cop_With_Tech ~ Access_to_Technology + ICT_Competency + Openness +
+  W_Interdisciplinary + W_Training + M_Digital_Skills + Collaboration +
+  Finance_barrier + Gov_barrier + log_Total_Employed
+
+ols_model <- lm(ols_formula, data = df_model)
+summary(ols_model)
+```
+
+```{r morans-i}
+moran.test(residuals(ols_model), lw, zero.policy = TRUE)
+
+```
+
+### Moran's I Test on OLS Residuals
+
+The Moran's I statistic of **0.076** (p = 0.0000147) confirms that OLS
+residuals are spatially autocorrelated — nearby SMEs share more similar
+unexplained variation than expected by chance, violating the OLS
+independence assumption and justifying the use of spatial regression.
+
+```{r lm-tests}
+lm_tests <- lm.LMtests(ols_model, lw,
+                        test = c("LMlag", "LMerr", "RLMlag", "RLMerr"),
+                        zero.policy = TRUE)
+print(lm_tests)
+```
+
+### Lagrange Multiplier Tests — Model Selection
+
+| Test              | Statistic | p-value   | Decision        |
+|-------------------|-----------|-----------|-----------------|
+| LMlag (RSlag)     | 22.222    | 0.0000024 | Significant     |
+| LMerr (RSerr)     | 16.866    | 0.0000401 | Significant     |
+| RLMlag (adjRSlag) | 8.086     | 0.004     | Significant     |
+| RLMerr (adjRSerr) | 2.730     | 0.099     | Not significant |
+
+Both LMlag and LMerr are significant, confirming spatial dependence in
+both the outcome and error. The robust tests are decisive — **RLMlag
+remains significant (p = 0.004) while RLMerr loses significance (p =
+0.099)** after controlling for each other. This indicates that **spatial
+lag dependence dominates**, pointing toward the lag-side models (SAR/SDM).
+
+The robust LM tests partial out the contaminating effect of the other
+spatial channel before testing:
+
+-   **RLMlag** controls for spatial error dependence — asking whether
+    lag dependence remains significant *after* accounting for error
+    dependence
+-   **RLMerr** controls for spatial lag dependence — asking whether
+    error dependence remains significant *after* accounting for lag
+    dependence
+
+## SAR Nested Baseline
+
+```{r sar}
+sar_model <- lagsarlm(
+  ols_formula,
+  data = df_model,
+  listw = lw,
+  type = "lag",      # this specifies SAR
+  zero.policy = TRUE
+)
+```
+
+## 5. SDM Estimation
+
+```{r sdm}
+sdm_model <- lagsarlm(ols_formula,
+                       data        = df_model,
+                       listw       = lw, #The KNN k=5 row-standardised spatial weights matrix built 
+                       type        = "mixed",   # includes WX·theta terms
+                       zero.policy = TRUE) #Allows the function to proceed even if any unit has zero neighbours 
+
+summary(sdm_model)
+```
+
+**Rho (ρ = 0.150, p = 0.002):** Significant positive spatial lag
+coefficient confirms technology coping clusters geographically — an SME
+surrounded by high-coping peers scores approximately 0.15 units higher
+per unit increase in the average neighbour coping score, after
+controlling for own-firm characteristics and neighbour predictors.
+
+**Own-firm coefficients (β):** The same five predictors significant in
+OLS remain significant in SDM — `ICT_Competency`, `Openness`,
+`W_Interdisciplinary`, `W_Training`, and `M_Digital_Skills` — with
+near-identical magnitudes, confirming coefficient stability after
+spatial correction. `log_Total_Employed` remains marginally significant
+(p = 0.028).
+
+**Neighbour spillover coefficients (θ):** Only
+`lag.Access_to_Technology` is significant (θ = −0.165, p = 0.011),
+suggesting that SMEs surrounded by neighbours with high technology
+access actually cope slightly less well — a potential competitive
+substitution effect. All other lag terms are non-significant, indicating
+spillovers from neighbours' predictor values are limited for this
+sample.
+
+**LR test for ρ:** LR = 9.20 (p = 0.002), so the spatial lag of y is
+needed. (This tests ρ = 0, not θ = 0. The SDM-vs-SAR test of the θ
+terms is in Section 9 and gives p = 0.058.)
+
+## 6. SDM Spatial Impacts (Direct, Indirect, Total)
+
+```{r sdm-impacts}
+sdm_impacts <- impacts(sdm_model, listw = lw, zstats = TRUE, R = 200)
+summary(sdm_impacts, zstats = TRUE, short = TRUE)
+```
+
+| Effect       | Meaning                                                                                                                                     |
+|----------------|--------------------------------------------------------|
+| **Direct**   | Effect on the focal SME of a 1-unit rise in *its own* predictor, after all rounds of $\rho Wy$ feedback ≈ $\beta / (1 - \rho)$              |
+| **Indirect** | Total effect on *all other SMEs* from the same 1-unit rise, via both $\rho Wy$ propagation and $WX\theta$ ≈ $\theta / (1-\rho)$ + rho chain |
+| **Total**    | Direct + Indirect — full system-wide effect per unit change                                                                                 |
+
+------------------------------------------------------------------------
+
+## 7. SDM Residual Diagnostics
+
+```{r sdm-moran}
+moran.test(residuals(sdm_model), lw, zero.policy = TRUE)
+```
+
+-   **Moran's I on SDM residuals:** I = −0.003 (p = 0.551) —
+    non-significant, confirming the SDM has fully absorbed the spatial
+    autocorrelation present in OLS residuals. The error term is now
+    spatially random
+
+```{r sdm-bp}
+ sdm_resid  <- residuals(sdm_model)
+X_mat      <- model.matrix(ols_formula, data = df_model)
+bp_df      <- as.data.frame(X_mat[, -1])
+bp_df$sq_resid <- sdm_resid^2
+bp_aux     <- lm(sq_resid ~ ., data = bp_df)
+bp_stat    <- summary(bp_aux)$r.squared * length(sdm_resid)
+bp_df_stat <- ncol(X_mat) - 1
+bp_pval    <- pchisq(bp_stat, df = bp_df_stat, lower.tail = FALSE)
+
+cat("Breusch-Pagan statistic:", round(bp_stat, 4),
+    "  df:", bp_df_stat,
+    "  p-value:", round(bp_pval, 4), "\n")
+```
+
+-   **Breusch-Pagan test:** statistic = 18.27 (p = 0.051) — borderline
+    non-significant, suggesting homoskedasticity holds marginally.
+
+------------------------------------------------------------------------
+
+## 8. SDM Coefficient Plot
+
+```{r sdm-coeff-plot, fig.cap="SDM coefficient plot: own-X (beta) and neighbour-WX (theta) estimates with 95% CI"}
+sdm_coef_raw <- as.data.frame(summary(sdm_model)$Coef)
+sdm_coef_raw$Variable <- rownames(sdm_coef_raw)
+colnames(sdm_coef_raw)[1:4] <- c("Estimate", "Std_Error", "z_value", "p_value")
+
+sdm_coef <- sdm_coef_raw %>%
+  filter(!Variable %in% c("(Intercept)", "rho")) %>%
+  mutate(
+    Term_Type   = ifelse(grepl("^lag\\.", Variable),
+                         "WX (theta — neighbour X)",
+                         "X (beta — own)"),
+    Clean_Name  = gsub("^lag\\.", "W_", Variable),
+    Significant = ifelse(p_value < 0.05, "p < 0.05", "n.s.")
+  )
+
+ggplot(sdm_coef,
+       aes(x = reorder(Clean_Name, Estimate),
+           y = Estimate,
+           colour = Significant,
+           shape  = Term_Type)) +
+  geom_point(size = 3.5) +
+  geom_errorbar(aes(ymin = Estimate - 1.96 * Std_Error,
+                    ymax = Estimate + 1.96 * Std_Error),
+                width = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  coord_flip() +
+  scale_colour_manual(values = c("p < 0.05" = "#1b7837", "n.s." = "#d73027")) +
+  scale_shape_manual(values  = c("X (beta — own)"           = 16,
+                                  "WX (theta — neighbour X)" = 17)) +
+  labs(title    = "SDM Coefficient Plot",
+       subtitle = "Circles = beta (own X)   |   Triangles = theta (neighbour WX)   |   95% CI",
+       x = NULL, y = "Estimate", colour = NULL, shape = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+------------------------------------------------------------------------
+
+## 9. Model Comparison
+
+```{r sar-sem-for-comparison, echo=FALSE}
+# SAR and SEM estimated here solely for AIC/LogLik comparison table
+sar_model <- lagsarlm(ols_formula, data = df_model, listw = lw, zero.policy = TRUE)
+sem_model <- errorsarlm(ols_formula, data = df_model, listw = lw, zero.policy = TRUE)
+```
+
+```{r model-comparison}
+ols_r2       <- summary(ols_model)$r.squared
+sar_pseudoR2 <- cor(fitted(sar_model), df_model$Cop_With_Tech)^2
+sem_pseudoR2 <- cor(fitted(sem_model), df_model$Cop_With_Tech)^2
+sdm_pseudoR2 <- cor(fitted(sdm_model), df_model$Cop_With_Tech)^2
+
+comparison_df <- data.frame(
+  Model        = c("OLS", "SAR", "SEM", "SDM"),
+  AIC          = round(c(AIC(ols_model), AIC(sar_model), AIC(sem_model), AIC(sdm_model)), 2),
+  LogLik       = round(c(as.numeric(logLik(ols_model)), as.numeric(logLik(sar_model)),
+                          as.numeric(logLik(sem_model)), as.numeric(logLik(sdm_model))), 2),
+  R2_PseudoR2  = round(c(ols_r2, sar_pseudoR2, sem_pseudoR2, sdm_pseudoR2), 4),
+  Spatial_Coef = c(NA, round(sar_model$rho, 4), round(sem_model$lambda, 4), round(sdm_model$rho, 4)),
+  Has_WX_theta = c("No", "No", "No", "Yes")
+)
+
+print(comparison_df)
+```
+
+### Model Comparison — OLS vs SAR vs SEM vs SDM
+
+**OLS** is the weakest model — highest AIC (926.26) and lowest pseudo-R²
+(0.658), confirming that ignoring spatial dependence produces inferior
+fit and unreliable inference.
+
+**SAR** achieves the lowest AIC (908.59) among all four models,
+indicating it fits the data most parsimoniously. The significant ρ =
+0.130 confirms outcome-to-outcome spatial spillovers — nearby SMEs'
+coping scores directly pull focal coping — consistent with the LM test
+results favouring the lag-side specification.
+
+**SEM** improves over OLS (AIC = 912.92) but is outperformed by both SAR
+and SDM, suggesting that while shared unobserved local conditions exist
+(λ = 0.194), the dominant spatial channel is outcome contagion rather
+than error clustering.
+
+**SDM** achieves the highest pseudo-R² (0.672) and best log-likelihood
+(−432.39), confirming it captures the most variation by modelling both
+ρWy and WX·θ simultaneously. However it carries a higher AIC (910.78)
+than SAR (908.59) due to the penalty for estimating 10 additional WX·θ
+parameters.
+
+------------------------------------------------------------------------
+
+### LR Test — SDM vs SAR
+
+```{r lr-test-sdm-sar}
+# Tests H0: all theta = 0 (SDM reduces to SAR)
+lr_stat <- 2 * (as.numeric(logLik(sdm_model)) - as.numeric(logLik(sar_model)))
+lr_df   <- length(predictors)
+lr_pval <- pchisq(lr_stat, df = lr_df, lower.tail = FALSE)
+
+cat("LR statistic:", round(lr_stat, 4),
+    "  df:", lr_df,
+    "  p-value:", round(lr_pval, 4), "\n")
+```
+
+The Likelihood Ratio test of H₀: **all θ = 0** (SDM reduces to SAR) is
+**marginally non-significant** (p = 0.058). This means the WX·θ terms as
+a **group** do not significantly improve fit over SAR at the
+conventional 5% threshold, though they approach significance at 10%.
+
+**Overall verdict:** SAR is the most parsimonious specification by AIC.
+SDM is defensible on theoretical grounds — one θ term is individually
+significant — but the data do not provide strong collective evidence that all neighbour
+predictor spillovers are jointly necessary beyond the SAR structure.
+
+------------------------------------------------------------------------
+
+## 10. Spatial Distribution Maps
+
+```{r outcome-map, fig.cap="Spatial distribution of Coping with Technology across 1,010 SMEs"}
+ggplot(df_model, aes(x = lon, y = lat, colour = Cop_With_Tech)) +
+  geom_point(size = 1.5, alpha = 0.7) +
+  scale_colour_viridis_c(option = "plasma", name = "Cop_With_Tech") +
+  labs(title    = "Spatial Distribution: Coping with Technology",
+       subtitle = "Each point = one SME. Colour intensity = Cop_With_Tech score.",
+       x = "Longitude", y = "Latitude") +
+  theme_bw()
+```
+
+**Interpretation:** The outcome map reveals geographic concentration of
+high-coping SMEs (bright colours), visually motivating the need for
+spatial modelling.
+
+------------------------------------------------------------------------
+
+*End of SDM Analysis*

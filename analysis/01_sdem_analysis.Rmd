@@ -1,0 +1,279 @@
+---
+title: "Spatial Durbin Error Model (SDEM) Analysis"
+subtitle: "Coping with Technology Among SMEs — k = 5 Nearest Neighbours"
+author: "Statistical Modelling Group 1, USIU-Africa"
+date: "March 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  warning    = FALSE,
+  message    = FALSE,
+  fig.width  = 8,
+  fig.height = 5.5,
+  fig.align  = "center"
+)
+library(readxl); library(spdep); library(spatialreg); library(sf)
+library(sp); library(ggplot2); library(dplyr); library(lmtest)
+library(corrplot); library(viridis); library(gridExtra)
+```
+
+## Background
+
+The SDEM has two equations:
+
+$$y = X\beta + WX\theta + u, \qquad u = \lambda W u + \varepsilon$$
+
+- **β**: effect of a firm's own characteristics on its own coping score.
+- **θ**: effect of the *average* characteristics of its 5 nearest neighbours (a one-hop, local spillover).
+- **λ**: how much of the unexplained part of coping is shared with neighbours (unmeasured local conditions).
+
+There is no ρWy term, so β and θ can be read directly. No spatial-multiplier correction is needed.
+
+## 1. Data Preparation
+
+```{r data-loading}
+df <- read_excel("../data/Cleaned_Mapping_Data.xlsx")
+
+vars <- c("Cop_With_Tech", "Access_to_Technology", "ICT_Competency", "Openness",
+          "W_Interdisciplinary", "W_Training", "M_Digital_Skills", "Collaboration",
+          "Finance_barrier", "Gov_barrier", "Total_Number_Employed",
+          "_geopoint_latitude", "_geopoint_longitude")
+
+df_model <- df[, vars] %>%
+  rename(lat = `_geopoint_latitude`, lon = `_geopoint_longitude`) %>%
+  na.omit() %>%
+  mutate(log_Total_Employed = log1p(Total_Number_Employed))
+
+predictors <- c("Access_to_Technology", "ICT_Competency", "Openness",
+                "W_Interdisciplinary", "W_Training", "M_Digital_Skills",
+                "Collaboration", "Finance_barrier", "Gov_barrier",
+                "log_Total_Employed")
+
+cat("Observations after cleaning:", nrow(df_model), "\n")
+```
+
+## 2. Descriptive Statistics
+
+```{r summary-stats}
+summary(df_model[, c("Cop_With_Tech", predictors)])
+```
+
+## 3. Spatial Weights Matrix (k = 5 KNN)
+
+```{r spatial-weights}
+# Jitter duplicate coordinates (by < 1 m) so KNN can order neighbours
+coord_df <- data.frame(lon = df_model$lon, lat = df_model$lat)
+dup_mask <- duplicated(coord_df) | duplicated(coord_df, fromLast = TRUE)
+
+set.seed(42)
+df_model$lon_jit <- df_model$lon
+df_model$lat_jit <- df_model$lat
+
+if (any(dup_mask)) {
+  n_dup <- sum(dup_mask)
+  df_model$lon_jit[dup_mask] <- df_model$lon[dup_mask] + runif(n_dup, -0.000005, 0.000005)
+  df_model$lat_jit[dup_mask] <- df_model$lat[dup_mask] + runif(n_dup, -0.000005, 0.000005)
+  cat("Duplicate coordinates jittered:", n_dup, "observations\n")
+} else {
+  cat("No duplicate coordinates detected.\n")
+}
+
+coords_jit <- cbind(df_model$lon_jit, df_model$lat_jit)
+knn5 <- knn2nb(knearneigh(coords_jit, k = 5))
+lw   <- nb2listw(knn5, style = "W", zero.policy = TRUE)
+summary(lw)
+```
+
+## 4. OLS Baseline & Spatial Autocorrelation Tests
+
+```{r ols}
+formula_ols <- Cop_With_Tech ~ Access_to_Technology + ICT_Competency + Openness +
+  W_Interdisciplinary + W_Training + M_Digital_Skills + Collaboration +
+  Finance_barrier + Gov_barrier + log_Total_Employed
+
+ols_model <- lm(formula_ols, data = df_model)
+summary(ols_model)
+```
+
+```{r morans-i}
+moran.test(residuals(ols_model), lw, zero.policy = TRUE)
+```
+
+```{r lm-tests}
+lm_tests <- lm.LMtests(ols_model, lw,
+                       test = c("LMlag", "LMerr", "RLMlag", "RLMerr"),
+                       zero.policy = TRUE)
+print(lm_tests)
+```
+
+**Reading the tests:** Moran's I on the OLS residuals is 0.076 (p < 0.001), so nearby SMEs have more similar unexplained coping than chance would give. Both LMlag (22.2) and LMerr (16.9) are significant. In the robust versions, only RLMlag stays significant (p = 0.004; RLMerr p = 0.098). This leans towards lag-type dependence, so the SDEM is compared directly with the SAR and SDM below.
+
+## 5. SEM (Nested Baseline)
+
+```{r sem}
+sem_model <- errorsarlm(formula_ols,
+                        data        = df_model,
+                        listw       = lw,
+                        zero.policy = TRUE)
+```
+
+## 6. SDEM Model
+
+```{r sdem}
+sdem_model <- errorsarlm(formula_ols,
+                         data        = df_model,
+                         listw       = lw,
+                         etype       = "emixed",   # adds the WX·theta terms
+                         zero.policy = TRUE)
+summary(sdem_model)
+```
+
+### Interpretation
+
+**λ = 0.146 (LR p = 0.004).** Part of the unexplained variation in coping is shared with each firm's five nearest neighbours. This fits unmeasured local conditions, such as connectivity or nearby support services, that cluster geographically.
+
+**Own-firm effects (β).** Five predictors are significant at p < 0.01:
+
+- `ICT_Competency` (0.152)
+- `Openness` (0.095)
+- `W_Interdisciplinary` (0.210)
+- `W_Training` (0.200)
+- `M_Digital_Skills` (0.207)
+
+`log_Total_Employed` is significant at p = 0.026 (β = 0.037). Access to technology, collaboration and the finance and government barriers are not significant.
+
+**Neighbour spillovers (θ).** Three are significant:
+
+- `lag.ICT_Competency` (θ = 0.181, p = 0.034)
+- `lag.W_Training` (θ = 0.169, p = 0.016)
+- `lag.Access_to_Technology` (θ = −0.171, p = 0.016)
+
+Being near skilled, well-trained firms goes with higher coping, even after holding a firm's own levels fixed. The negative access term may reflect competition for the same customers or resources. That reading is a hypothesis, not something the model tests.
+
+## 7. Direct and Indirect Effects
+
+```{r sdem-impacts}
+sdem_impacts <- impacts(sdem_model, listw = lw, zstats = TRUE, R = 200)
+summary(sdem_impacts, zstats = TRUE, short = TRUE)
+```
+
+With no spatial lag of y, the direct effect equals β, the indirect (spillover) effect equals θ, and the total effect equals β + θ. ICT competency (total 0.333) and training (total 0.369) have the largest total effects.
+
+```{r sdem-coeff-plot, fig.cap="SDEM estimates with 95% confidence intervals: circles are own effects (beta), triangles are neighbour spillovers (theta)"}
+sdem_coef_raw <- as.data.frame(summary(sdem_model)$Coef)
+sdem_coef_raw$Variable <- rownames(sdem_coef_raw)
+colnames(sdem_coef_raw)[1:4] <- c("Estimate", "Std_Error", "z_value", "p_value")
+
+sdem_coef <- sdem_coef_raw %>%
+  filter(!Variable %in% c("(Intercept)", "lambda")) %>%
+  mutate(
+    Term_Type   = ifelse(grepl("^lag\\.", Variable),
+                         "WX (theta — neighbour X)",
+                         "X (beta — own)"),
+    Clean_Name  = gsub("^lag\\.", "W_", Variable),
+    Significant = ifelse(p_value < 0.05, "p < 0.05", "n.s.")
+  )
+
+ggplot(sdem_coef,
+       aes(x = reorder(Clean_Name, Estimate), y = Estimate,
+           colour = Significant, shape = Term_Type)) +
+  geom_point(size = 3.5) +
+  geom_errorbar(aes(ymin = Estimate - 1.96 * Std_Error,
+                    ymax = Estimate + 1.96 * Std_Error), width = 0.3) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  coord_flip() +
+  scale_colour_manual(values = c("p < 0.05" = "#1b7837", "n.s." = "#d73027")) +
+  scale_shape_manual(values  = c("X (beta — own)" = 16,
+                                 "WX (theta — neighbour X)" = 17)) +
+  labs(title = "SDEM Coefficient Plot",
+       subtitle = "Circles = beta (own X)   |   Triangles = theta (neighbour WX)   |   95% CI",
+       x = NULL, y = "Estimate", colour = NULL, shape = NULL) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+## 8. SDEM Residual Diagnostics
+
+```{r sdem-moran}
+sdem_resid <- residuals(sdem_model)
+moran.test(sdem_resid, lw, zero.policy = TRUE)
+```
+
+```{r sdem-bp}
+# Manual Breusch-Pagan (bptest() does not accept sarlm objects)
+X_mat          <- model.matrix(formula_ols, data = df_model)
+bp_df          <- as.data.frame(X_mat[, -1])
+bp_df$sq_resid <- sdem_resid^2
+bp_aux         <- lm(sq_resid ~ ., data = bp_df)
+bp_stat        <- summary(bp_aux)$r.squared * length(sdem_resid)
+bp_df_stat     <- ncol(X_mat) - 1
+bp_pval        <- pchisq(bp_stat, df = bp_df_stat, lower.tail = FALSE)
+
+cat("Breusch-Pagan statistic:", round(bp_stat, 4),
+    "  df:", bp_df_stat, "  p-value:", round(bp_pval, 4), "\n")
+```
+
+Moran's I on the SDEM residuals is about zero (p = 0.50), so the spatial pattern seen in the OLS residuals has been absorbed. The Breusch-Pagan test is borderline (p = 0.054): there is no strong evidence of non-constant variance, but it is close.
+
+## 9. Likelihood Ratio Test: SDEM vs SEM
+
+```{r lr-test-sdem-sem}
+# H0: all theta = 0 (SDEM reduces to SEM)
+lr_stat <- 2 * (as.numeric(logLik(sdem_model)) - as.numeric(logLik(sem_model)))
+lr_df   <- length(predictors)
+lr_pval <- pchisq(lr_stat, df = lr_df, lower.tail = FALSE)
+
+cat("LR statistic:", round(lr_stat, 4),
+    "  df:", lr_df, "  p-value:", round(lr_pval, 4), "\n")
+```
+
+LR = 21.42 on 10 df (p = 0.018). The neighbour terms are jointly significant, so the SDEM fits better than the SEM.
+
+## 10. Model Comparison
+
+```{r full-comparison}
+sar_model <- lagsarlm(formula_ols, data = df_model, listw = lw, zero.policy = TRUE)
+sdm_model <- lagsarlm(formula_ols, data = df_model, listw = lw,
+                      type = "mixed", zero.policy = TRUE)
+
+pseudoR2 <- function(m) cor(fitted(m), df_model$Cop_With_Tech)^2
+
+full_comparison <- data.frame(
+  Model           = c("OLS", "SAR", "SDM", "SEM", "SDEM"),
+  AIC             = round(c(AIC(ols_model), AIC(sar_model), AIC(sdm_model),
+                            AIC(sem_model), AIC(sdem_model)), 2),
+  LogLik          = round(sapply(list(ols_model, sar_model, sdm_model,
+                                      sem_model, sdem_model),
+                                 function(m) as.numeric(logLik(m))), 2),
+  R2_PseudoR2     = round(c(summary(ols_model)$r.squared, pseudoR2(sar_model),
+                            pseudoR2(sdm_model), pseudoR2(sem_model),
+                            pseudoR2(sdem_model)), 4),
+  Rho             = c(NA, round(summary(sar_model)$rho, 4),
+                      round(summary(sdm_model)$rho, 4), NA, NA),
+  Lambda          = c(NA, NA, NA, round(summary(sem_model)$lambda, 4),
+                      round(summary(sdem_model)$lambda, 4)),
+  Has_Wy          = c("No", "Yes", "Yes", "No", "No"),
+  Has_WX          = c("No", "No", "Yes", "No", "Yes"),
+  Spatial_Error   = c("No", "No", "No", "Yes", "Yes"),
+  Spillover_Reach = c("None", "Global", "Global", "Local-error", "Local")
+)
+print(full_comparison)
+```
+
+## 11. Conclusion
+
+- **Spatial models beat OLS.** All four spatial models lower the AIC by 13–18 points and remove the residual spatial autocorrelation.
+- **The spatial models are close to one another.** Their AICs are within about 4 points. The SAR has the lowest AIC (908.6), and the SDM and SDEM have almost the same log-likelihood (−432.4 vs −432.8).
+- **Why report the SDEM.** It is the model in which the neighbour terms are jointly significant (LR p = 0.018 against the SEM; the SDM-vs-SAR test gives p = 0.058). Its β and θ can also be read directly, with no multiplier correction.
+- **Substantive story.** A firm's own skills matter most (interdisciplinary work, training, digital skills, ICT competency, openness). On top of that, being near firms with strong ICT competency and training is linked to better coping.
+- **Limits.** The data are cross-sectional, so these are associations, not causal effects. The results depend on the choice of W (k = 5 KNN, which here forms 32 disconnected clusters of firms). The Breusch-Pagan test is borderline.
